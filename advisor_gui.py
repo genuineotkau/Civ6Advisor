@@ -9,7 +9,7 @@ import anthropic
 
 # ============== 配置 ==============
 LUA_LOG = r"C:\Users\14210\AppData\Local\Firaxis Games\Sid Meier's Civilization VI\Logs\Lua.log"
-API_KEY = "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"
+API_KEY = 
 client  = anthropic.Anthropic(api_key=API_KEY)
 MAX_IMG_DIM = 1568
 HISTORY_FILE = "history.txt"      # 保存在程序当前目录，永不清空、末尾续写
