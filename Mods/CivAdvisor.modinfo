@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Mod id="a3f1c9d2-5e7b-4a11-9c3e-civadvisor001" version="1">
+  <Properties>
+    <Name>Civ Advisor (Read-Only)</Name>
+    <Description>-01-</Description>
+    <Authors>You</Authors>
+    <AffectsSavedGames>0</AffectsSavedGames>
+  </Properties>
+  <Files>
+    <File>CivAdvisor_Reader.lua</File>
+    <File>CivAdvisor_Reader.xml</File>
+  </Files>
+  <Components>
+    <AddUserInterfaces id="CivAdvisorUI">
+      <Properties>
+        <Context>InGame</Context>
+      </Properties>
+      <File>CivAdvisor_Reader.xml</File>
+    </AddUserInterfaces>
+  </Components>
+</Mod>

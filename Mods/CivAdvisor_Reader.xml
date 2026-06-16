@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Context>
+  <Label ID="CoordLabel"
+         Anchor="L,C"
+         Offset="24,0"
+         Font="TomahawkBold24"
+         FontStyle="Shadow"
+         String="CivAdvisor 坐标就绪"/>
+</Context>
