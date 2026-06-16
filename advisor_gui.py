@@ -1,6 +1,6 @@
 # advisor_gui.py —— 文明6 实时顾问（可切换AI源 / 全图资源 / 图片粘贴上传 / 分阶段进度）
 # 依赖: pip install anthropic pillow
-import os, io, json, time, base64, threading, queue
+import os, io, json, time, base64, threading, queue, re
 import tkinter as tk
 from tkinter import scrolledtext, filedialog, ttk
 from PIL import Image, ImageGrab
@@ -8,8 +8,8 @@ from PIL import Image, ImageGrab
 import anthropic
 
 # ============== 配置 ==============
-LUA_LOG = 
-API_KEY = 
+LUA_LOG = ""
+API_KEY = ""
 client  = anthropic.Anthropic(api_key=API_KEY)
 MAX_IMG_DIM = 1568
 HISTORY_FILE = "history.txt"      # 保存在程序当前目录，永不清空、末尾续写
@@ -32,7 +32,18 @@ MODELS = [
 ]
 MODEL = "claude-sonnet-4-6"
 
+COORD_RULE = (
+    "【坐标方向铁律】Civ6 这里按游戏地图坐标理解方向：x 增大=东/右，x 减小=西/左；"
+    "y 增大=北/上，y 减小=南/下。判断南北时必须看 y：目标 y 更大就是更北，"
+    "目标 y 更小就是更南。例：从(28,7)到(36,12)是东北。若方向和坐标冲突，以坐标为准。"
+)
+
 SYSTEM = """你是一名文明6(Civilization VI)顶尖玩家兼实时对局顾问，全程用中文。我玩全DLC+全游戏模式。
+
+【坐标方向铁律】
+x 增大=东/右，x 减小=西/左；y 增大=北/上，y 减小=南/下。
+判断南北只看 y：目标 y 更大就是更北，目标 y 更小就是更南。例：从(28,7)到(36,12)是东北。
+如果你对方向不确定，只给坐标；如果方向和坐标冲突，以坐标为准。
 
 【常规状态JSON·每回合】
 - config.systems/gameModes: 本局规则开关。
@@ -187,6 +198,145 @@ def _map_summary_text(md):
     return "\n".join(lines)
 
 
+_CONTEXT_MARKER_RE = re.compile(r"(?i)(?<![A-Za-z0-9_/])/(sm|s|m)(?![A-Za-z0-9_])")
+
+
+def _parse_context_markers(raw):
+    want_state, want_map = False, False
+
+    def remove_marker(match):
+        nonlocal want_state, want_map
+        marker = match.group(1).lower()
+        want_state = want_state or "s" in marker
+        want_map = want_map or "m" in marker
+        return " "
+
+    cmd = _CONTEXT_MARKER_RE.sub(remove_marker, raw)
+    return want_state, want_map, " ".join(cmd.split())
+
+
+def _coord(obj):
+    if isinstance(obj, dict) and obj.get("x") is not None and obj.get("y") is not None:
+        return obj.get("x"), obj.get("y")
+    return None
+
+
+def _direction_from(origin, target):
+    ox, oy = origin
+    tx, ty = target
+    dx, dy = tx - ox, ty - oy
+    if dx == 0 and dy == 0:
+        return "当前位置"
+    ns = "北" if dy > 0 else ("南" if dy < 0 else "")
+    ew = "东" if dx > 0 else ("西" if dx < 0 else "")
+    if ns and ew:
+        return ew + ns
+    return ns or ew or "同坐标轴"
+
+
+def _dist2(origin, target):
+    ox, oy = origin
+    tx, ty = target
+    return (tx - ox) * (tx - ox) + (ty - oy) * (ty - oy)
+
+
+def _iter_city_points(st):
+    cities = st.get("cities") if isinstance(st, dict) else None
+    if isinstance(cities, dict):
+        iterable = cities.values()
+    elif isinstance(cities, list):
+        iterable = cities
+    else:
+        iterable = []
+    for i, city in enumerate(iterable, 1):
+        xy = _coord(city)
+        if xy:
+            name = city.get("name") if isinstance(city, dict) else None
+            yield name or f"城市{i}", xy
+
+
+def _reference_point(st):
+    if not isinstance(st, dict):
+        return None, None
+    units = st.get("units") or []
+    if isinstance(units, list):
+        for u in units:
+            if isinstance(u, dict) and "SETTLER" in str(u.get("type", "")):
+                c = _coord(u)
+                if c: return "当前开拓者", c
+        for u in units:
+            c = _coord(u)
+            if c: return "当前单位", c
+    expansion = st.get("expansion") or {}
+    settlers = expansion.get("settlers") if isinstance(expansion, dict) else None
+    if isinstance(settlers, list) and settlers:
+        c = _coord(settlers[0])
+        if c: return "开拓者", c
+    for name, xy in _iter_city_points(st):
+        return name, xy
+    return None, None
+
+
+def _neighbor_direction_text(st, limit=16):
+    if not isinstance(st, dict):
+        return None
+    cities = list(_iter_city_points(st))
+    expansion = st.get("expansion") or {}
+    neighbors = expansion.get("neighbors") if isinstance(expansion, dict) else None
+    if not cities or not isinstance(neighbors, list):
+        return None
+    items = []
+    for neighbor in neighbors:
+        nxy = _coord(neighbor)
+        if not nxy:
+            continue
+        city_name, city_xy = min(cities, key=lambda item: _dist2(item[1], nxy))
+        owner = neighbor.get("owner", "邻近城市") if isinstance(neighbor, dict) else "邻近城市"
+        items.append((city_name, city_xy, owner, nxy, _dist2(city_xy, nxy)))
+    items.sort(key=lambda item: item[4])
+    return "邻近城市方向: " + " | ".join(
+        f"{city}({cxy[0]},{cxy[1]})->{owner}({nxy[0]},{nxy[1]})={_direction_from(cxy, nxy)}"
+        for city, cxy, owner, nxy, _ in items[:limit]
+    ) if items else None
+
+
+def _direction_check_text(st, md=None, candidate_limit=12, hut_limit=8):
+    label, origin = _reference_point(st)
+    if not origin:
+        return COORD_RULE
+    lines = [COORD_RULE, f"【方向预计算】以下方向均以{label}({origin[0]},{origin[1]})为参照。"]
+    expansion = st.get("expansion") or {} if isinstance(st, dict) else {}
+    candidates = expansion.get("candidates") if isinstance(expansion, dict) else None
+    if isinstance(candidates, list) and candidates:
+        items = []
+        for c in candidates[:candidate_limit]:
+            xy = _coord(c)
+            if xy:
+                score = c.get("score", "?") if isinstance(c, dict) else "?"
+                items.append(f"({xy[0]},{xy[1]})={_direction_from(origin, xy)}[score={score}]")
+        if items:
+            lines.append("候选城点方向: " + " | ".join(items))
+    huts = (md or {}).get("goodyHuts") if isinstance(md, dict) else None
+    if isinstance(huts, list) and huts:
+        sorted_huts = sorted((h for h in huts if _coord(h)), key=lambda h: _dist2(origin, _coord(h)))
+        items = []
+        for h in sorted_huts[:hut_limit]:
+            xy = _coord(h)
+            items.append(f"({xy[0]},{xy[1]})={_direction_from(origin, xy)}")
+        if items:
+            lines.append("最近部落村庄方向: " + " | ".join(items))
+    neighbor_text = _neighbor_direction_text(st)
+    if neighbor_text:
+        lines.append(neighbor_text)
+    return "\n".join(lines)
+
+
+def _state_text(st, md=None):
+    if not st:
+        return "(暂无局势数据)"
+    return _direction_check_text(st, md) + "\n\n" + json.dumps(st, ensure_ascii=False)
+
+
 def encode_image(img):
     img = img.convert("RGB"); w, h = img.size
     s = min(1.0, MAX_IMG_DIM / max(w, h))
@@ -257,7 +407,7 @@ class AdvisorApp:
         self.poll_queue()
         self.log("系统",
                  f"顾问已启动，当前 AI 源：{MODEL}（右上角可切换）。\n"
-                 "文字框命令前缀：/s=附带局势  /m=附带全图资源  /sm=两者都带（命令可为空，如直接发 /sm）。\n"
+                 "文字框命令标记：/s=附带局势  /m=附带全图资源  /sm=两者都带（可放句首、句中或句尾）。\n"
                  "不带前缀=纯对话。图片：打字说明想问什么(可留空)，Win+Shift+S 截图后 Ctrl+V 粘贴。")
 
     # ---------- 通用 ----------
@@ -379,7 +529,7 @@ class AdvisorApp:
         ui_queue.put(("status", "🖼 正在压缩图片…"))
         b64 = encode_image(img)
         ui_queue.put(("status", f"⏳ 图片已就绪，正在请求 {MODEL} …"))
-        state_txt = json.dumps(st, ensure_ascii=False) if st else "(暂无局势数据)"
+        state_txt = _state_text(st, md)
         map_txt   = _map_summary_text(md) or "(暂无全图资源数据)"
         head = "这是当前游戏地图截图，附下方只读局势数据和全图资源扫描。\n"
         if user_text:
@@ -404,14 +554,8 @@ class AdvisorApp:
         if not raw: return
         self.entry.delete(0, "end")
 
-        # 解析前缀：/s 附带局势, /m 附带全图资源, /sm 两者都带
-        want_state, want_map, cmd = False, False, raw
-        low = raw.lower()
-        for pre, ws, wm in (("/sm", True, True), ("/s", True, False), ("/m", False, True)):
-            if low == pre or low.startswith(pre + " "):
-                want_state, want_map = ws, wm
-                cmd = raw[len(pre):].strip()        # 前缀后的命令，可为空
-                break
+        # 解析命令标记：/s 附带局势, /m 附带全图资源, /sm 两者都带；可放在句首、句中或句尾。
+        want_state, want_map, cmd = _parse_context_markers(raw)
 
         # 无前缀 → 纯对话，保持原行为
         if not (want_state or want_map):
@@ -429,7 +573,7 @@ class AdvisorApp:
 
         parts = []
         if want_state:
-            parts.append("【局势数据】\n" + (json.dumps(st, ensure_ascii=False) if st else "(暂无局势数据，mod 未就绪或未进对局)"))
+            parts.append("【局势数据】\n" + (_state_text(st, md) if st else "(暂无局势数据，mod 未就绪或未进对局)"))
         if want_map:
             parts.append(_map_summary_text(md) or "(暂无全图资源数据，全图扫描每5回合触发一次)")
         instruction = cmd if cmd else (
@@ -450,7 +594,7 @@ class AdvisorApp:
         self.log("系统", f"{self._gather_note()}，正在请求模型…")
         md = self._get_map()
         map_txt = _map_summary_text(md) or "(全图资源扫描尚未到达)"
-        payload = ("【最新局势数据】\n" + json.dumps(st, ensure_ascii=False) + "\n\n" + map_txt +
+        payload = ("【最新局势数据】\n" + _state_text(st, md) + "\n\n" + map_txt +
                    "\n\n请给出最契合该领袖与开局的发展路线，以及接下来这一步的具体行动。")
         note = f"（已发送第{st.get('turn')}回合局势+全图资源，要求发展路线）"
         self._run(lambda: call_claude(payload, note), "局势建议")
@@ -463,7 +607,7 @@ class AdvisorApp:
         self.log("你", "（全图资源专项分析）")
         self.log("系统", f"{self._gather_note()}，正在请求模型…")
         map_txt = _map_summary_text(md)
-        state_txt = json.dumps(st, ensure_ascii=False) if st else "(无局势数据)"
+        state_txt = _state_text(st, md) if st else "(无局势数据)"
         payload = (map_txt + "\n\n【当前局势数据】\n" + state_txt +
                    "\n\n请专项分析：\n"
                    "1. 迷雾(v=D)和光雾(v=F)中有哪些无主高价值奢侈/战略资源，坐标在哪，优先抢哪些；\n"
