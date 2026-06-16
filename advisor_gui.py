@@ -8,7 +8,7 @@ from PIL import Image, ImageGrab
 import anthropic
 
 # ============== 配置 ==============
-LUA_LOG = r"C:\Users\14210\AppData\Local\Firaxis Games\Sid Meier's Civilization VI\Logs\Lua.log"
+LUA_LOG = 
 API_KEY = 
 client  = anthropic.Anthropic(api_key=API_KEY)
 MAX_IMG_DIM = 1568
